@@ -5,6 +5,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -60,8 +61,10 @@ func main() {
 	proxyMgr := NewProxyManager()
 
 	// Define Handlers
-	http.HandleFunc("/v1/models", handleModels(cfg))
+	http.HandleFunc("/v1/models", handleModels(cfg, false))
+	http.HandleFunc("/v2/models", handleModels(cfg, true))
 	http.HandleFunc("/v1/chat/completions", handleChatCompletions(cfg, stateMgr, router, proxyMgr))
+	http.HandleFunc("/v2/responses", handleResponses(cfg, stateMgr, router, proxyMgr))
 	http.HandleFunc("/v1/images/generations", handleImageGenerations(cfg, stateMgr, router, proxyMgr))
 	http.HandleFunc("/v1/images/edits", handleImageEdits(cfg, stateMgr, router, proxyMgr))
 	http.HandleFunc("/v1/audio/speech", handleAudioSpeech(cfg, stateMgr, router, proxyMgr))
@@ -74,8 +77,26 @@ func main() {
 	}
 }
 
-// Handler for GET /v1/models
-func handleModels(cfg *Config) http.HandlerFunc {
+func modelHasResponsesProvider(m ModelConfig) bool {
+	for _, p := range m.Providers {
+		if IsResponsesApiType(p.ApiType) {
+			return true
+		}
+	}
+	return false
+}
+
+func modelHasNonResponsesProvider(m ModelConfig) bool {
+	for _, p := range m.Providers {
+		if !IsResponsesApiType(p.ApiType) {
+			return true
+		}
+	}
+	return false
+}
+
+// Handler for GET /v1/models and GET /v2/models
+func handleModels(cfg *Config, responsesOnly bool) http.HandlerFunc {
 	type OpenAIModel struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -97,6 +118,15 @@ func handleModels(cfg *Config) http.HandlerFunc {
 		models := make([]OpenAIModel, 0, len(cfg.Models))
 		createdTime := time.Now().Unix() // Mock created time
 		for _, m := range cfg.Models {
+			if responsesOnly {
+				if !modelHasResponsesProvider(m) {
+					continue
+				}
+			} else {
+				if len(m.Providers) > 0 && !modelHasNonResponsesProvider(m) {
+					continue
+				}
+			}
 			models = append(models, OpenAIModel{
 				ID:      m.Name,
 				Object:  "model",
@@ -265,7 +295,7 @@ func executeUpstreamRequest(
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		// 5. Select Route (Model/Provider/AuthKey)
 		var err error
-		route, err = router.SelectRoute(modelName, attemptedKeys)
+		route, err = router.SelectRouteForEndpoint(modelName, endpoint, attemptedKeys)
 		if err != nil {
 			if lastFailedResp != nil {
 				// Retry failed because no more keys are available; fallback to last failed upstream response
@@ -278,7 +308,13 @@ func executeUpstreamRequest(
 				return nil, nil, hCtx, startTime, false
 			}
 			fmt.Printf("[ERROR] Routing failed for model %q: %v\n", modelName, err)
-			http.Error(w, fmt.Sprintf(`{"error": {"message": %q, "type": "rate_limit_error"}}`, err.Error()), http.StatusTooManyRequests)
+			if errors.Is(err, ErrUnsupportedApiType) || errors.Is(err, ErrNoProviders) {
+				http.Error(w, fmt.Sprintf(`{"error": {"message": %q, "type": "invalid_request_error"}}`, err.Error()), http.StatusBadRequest)
+			} else if errors.Is(err, ErrModelNotFound) {
+				http.Error(w, fmt.Sprintf(`{"error": {"message": %q, "type": "invalid_request_error"}}`, err.Error()), http.StatusNotFound)
+			} else {
+				http.Error(w, fmt.Sprintf(`{"error": {"message": %q, "type": "rate_limit_error"}}`, err.Error()), http.StatusTooManyRequests)
+			}
 			return nil, nil, hCtx, startTime, false
 		}
 
@@ -526,6 +562,74 @@ func handleChatCompletions(cfg *Config, stateMgr *StateManager, router *Router, 
 		// Access logging
 		elapsed := time.Since(startTime)
 		fmt.Printf("[INFO] [%s] Model=%s Provider=%s Key[%d] %d %s\n",
+			time.Now().Format("2006-01-02 15:04:05.000"), hCtx.modelName, route.ModelProvider.Name, route.KeyIndex, resp.StatusCode, elapsed)
+	}
+}
+
+func handleResponses(cfg *Config, stateMgr *StateManager, router *Router, proxyMgr *ProxyManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		bodyModifier := func(rawBody []byte, route *SelectedRoute, req *http.Request) ([]byte, string, error) {
+			return ModifyResponsesRequestBody(rawBody, route, req, cfg, proxyMgr)
+		}
+		route, resp, hCtx, startTime, ok := executeUpstreamRequest(plugins.EndpointResponses, w, r, cfg, stateMgr, router, proxyMgr, bodyModifier)
+		if !ok {
+			return
+		}
+		defer resp.Body.Close()
+
+		isSSE := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+
+		p := plugins.Get(route.ModelProvider.ApiType)
+		pluginCtx := buildPluginContext(route, r, cfg, proxyMgr)
+		pluginCtx.RawRequestBody = hCtx.rawBody
+		pluginCtx.IsStream = isSSE
+		pluginCtx.Request = r
+
+		// Copy upstream response headers unmodified
+		p.ModifyResponseHeaders(resp, w.Header(), pluginCtx)
+
+		var respBody io.Reader = resp.Body
+		if debug && isSSE {
+			respBody = &loggingReader{r: resp.Body}
+		}
+
+		var writer io.Writer = w
+		if flusher, ok := w.(http.Flusher); ok {
+			writer = flushingWriter{w: w, f: flusher}
+		}
+
+		if isSSE {
+			w.WriteHeader(resp.StatusCode)
+			if _, err := io.Copy(writer, respBody); err != nil {
+				fmt.Printf("[WARN] Error streaming responses body: %v\n", err)
+			}
+		} else {
+			rawResp, err := io.ReadAll(respBody)
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if resp.StatusCode == 400 {
+				fmt.Printf("[WARN] Upstream returned HTTP 400. Response body:\n%s\n", string(rawResp))
+			}
+
+			if debug {
+				upstreamContentType := resp.Header.Get("Content-Type")
+				bodyStr := string(rawResp)
+				if strings.HasPrefix(upstreamContentType, "application/json") {
+					bodyStr = FormatJSON(rawResp)
+				}
+				fmt.Printf("[DEBUG] --- UPSTREAM RESPONSE BODY (RAW) ---\n%s\n", bodyStr)
+			}
+
+			w.Header().Set("Content-Length", strconv.Itoa(len(rawResp)))
+			w.WriteHeader(resp.StatusCode)
+			_, _ = writer.Write(rawResp)
+		}
+
+		// Access logging
+		elapsed := time.Since(startTime)
+		fmt.Printf("[INFO] [%s] Model=%s Provider=%s Key[%d] %d %s (Responses)\n",
 			time.Now().Format("2006-01-02 15:04:05.000"), hCtx.modelName, route.ModelProvider.Name, route.KeyIndex, resp.StatusCode, elapsed)
 	}
 }

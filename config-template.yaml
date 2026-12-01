@@ -66,6 +66,23 @@ models:
         rate_limit: 10
         api_type: gemini
 
+#  - name: gpt-5-codex
+#    providers:
+#      - name: openai
+#        upstream: https://api.openai.com/v1/responses
+#        model: gpt-5-codex
+#        api_type: responses
+#        request_headers:
+#          delete:
+#            - bad_header
+#          extra:
+#            - X-Custom-Header: value
+#        request_body:
+#          delete:
+#            - metadata
+#          extra:
+#            - store: false
+
 
 providers:
   - name: gemini

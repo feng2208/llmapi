@@ -3928,5 +3928,513 @@ func TestRetryAcrossProviders(t *testing.T) {
 	})
 }
 
+func TestModelsV1AndV2Filtering(t *testing.T) {
+	cfg := &Config{
+		Models: []ModelConfig{
+			{
+				Name: "chat-only-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-openai", ApiType: "openai"},
+				},
+			},
+			{
+				Name: "gemini-only-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-gemini", ApiType: "gemini"},
+				},
+			},
+			{
+				Name: "responses-only-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-resp", ApiType: "responses"},
+				},
+			},
+			{
+				Name: "responses-case-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-resp2", ApiType: " Responses "},
+				},
+			},
+			{
+				Name: "mixed-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-openai", ApiType: "openai"},
+					{Name: "p-resp", ApiType: "responses"},
+				},
+			},
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", handleModels(cfg, false))
+	mux.HandleFunc("/v2/models", handleModels(cfg, true))
+
+	extractIDs := func(path string) map[string]bool {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", path, w.Code)
+		}
+		var list struct {
+			Object string `json:"object"`
+			Data   []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+			t.Fatalf("GET %s invalid JSON: %v", path, err)
+		}
+		ids := make(map[string]bool)
+		for _, item := range list.Data {
+			ids[item.ID] = true
+		}
+		return ids
+	}
+
+	v1IDs := extractIDs("/v1/models")
+	if !v1IDs["chat-only-model"] || !v1IDs["gemini-only-model"] || !v1IDs["mixed-model"] {
+		t.Errorf("expected chat-only-model, gemini-only-model, mixed-model in /v1/models, got %v", v1IDs)
+	}
+	if v1IDs["responses-only-model"] || v1IDs["responses-case-model"] {
+		t.Errorf("did not expect responses-only models in /v1/models, got %v", v1IDs)
+	}
+
+	v2IDs := extractIDs("/v2/models")
+	if !v2IDs["responses-only-model"] || !v2IDs["responses-case-model"] || !v2IDs["mixed-model"] {
+		t.Errorf("expected responses models in /v2/models, got %v", v2IDs)
+	}
+	if v2IDs["chat-only-model"] || v2IDs["gemini-only-model"] {
+		t.Errorf("did not expect non-responses models in /v2/models, got %v", v2IDs)
+	}
+}
+
+func TestResponsesAPI_EndpointIsolationAndApiTypeCheck(t *testing.T) {
+	chatCalled := false
+	tsChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chatCalled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[]}`))
+	}))
+	defer tsChat.Close()
+
+	respCalled := false
+	tsResp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		respCalled = true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response","status":"completed"}`))
+	}))
+	defer tsResp.Close()
+
+	cfg := &Config{
+		Clients: ClientsConfig{
+			RateLimit: 100,
+			Auth:      []ClientAuth{{Name: "c1", Key: "client-key"}},
+		},
+		Models: []ModelConfig{
+			{
+				Name: "chat-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-chat", Upstream: tsChat.URL, Model: "gpt-4o", ApiType: "openai"},
+				},
+			},
+			{
+				Name: "resp-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-resp", Upstream: tsResp.URL, Model: "gpt-5", ApiType: "responses"},
+				},
+			},
+			{
+				Name: "mixed-model",
+				Providers: []ModelProviderConfig{
+					{Name: "p-chat", Upstream: tsChat.URL, Model: "gpt-4o", ApiType: "openai"},
+					{Name: "p-resp", Upstream: tsResp.URL, Model: "gpt-5-resp", ApiType: "responses"},
+				},
+			},
+		},
+		Providers: []ProviderConf{
+			{Name: "p-chat", AuthKeys: []string{"chat-key"}},
+			{Name: "p-resp", AuthKeys: []string{"resp-key"}},
+		},
+	}
+
+	sm := NewStateManager()
+	router := NewRouter(cfg, sm)
+	proxyMgr := NewProxyManager()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", handleModels(cfg, false))
+	mux.HandleFunc("/v2/models", handleModels(cfg, true))
+	mux.HandleFunc("/v1/chat/completions", handleChatCompletions(cfg, sm, router, proxyMgr))
+	mux.HandleFunc("/v2/responses", handleResponses(cfg, sm, router, proxyMgr))
+
+	// 1. /v1/responses must NOT exist (404)
+	reqV1Resp := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"resp-model","input":"hi"}`)))
+	reqV1Resp.Header.Set("Authorization", "Bearer client-key")
+	reqV1Resp.Header.Set("Content-Type", "application/json")
+	wV1Resp := httptest.NewRecorder()
+	mux.ServeHTTP(wV1Resp, reqV1Resp)
+	if wV1Resp.Code != http.StatusNotFound {
+		t.Errorf("expected /v1/responses to return 404, got %d", wV1Resp.Code)
+	}
+
+	// 2. /v2/responses with non-responses model must fail with 400 and never hit upstream
+	reqNonResp := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"chat-model","input":"hi"}`)))
+	reqNonResp.Header.Set("Authorization", "Bearer client-key")
+	reqNonResp.Header.Set("Content-Type", "application/json")
+	wNonResp := httptest.NewRecorder()
+	mux.ServeHTTP(wNonResp, reqNonResp)
+	if wNonResp.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when requesting non-responses model on /v2/responses, got %d: %s", wNonResp.Code, wNonResp.Body.String())
+	}
+	if chatCalled {
+		t.Errorf("upstream chat server must not be called for /v2/responses")
+	}
+
+	// 3. /v1/chat/completions with responses-only model must fail with 400 and never hit upstream
+	reqChatOnResp := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{"model":"resp-model","messages":[{"role":"user","content":"hi"}]}`)))
+	reqChatOnResp.Header.Set("Authorization", "Bearer client-key")
+	reqChatOnResp.Header.Set("Content-Type", "application/json")
+	wChatOnResp := httptest.NewRecorder()
+	mux.ServeHTTP(wChatOnResp, reqChatOnResp)
+	if wChatOnResp.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when requesting responses-only model on /v1/chat/completions, got %d: %s", wChatOnResp.Code, wChatOnResp.Body.String())
+	}
+	if respCalled {
+		t.Errorf("upstream responses server must not be called for /v1/chat/completions")
+	}
+
+	// 4. /v2/responses with mixed-model must skip p-chat and route only to p-resp
+	chatCalled = false
+	respCalled = false
+	reqMixed := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"mixed-model","input":"hi"}`)))
+	reqMixed.Header.Set("Authorization", "Bearer client-key")
+	reqMixed.Header.Set("Content-Type", "application/json")
+	wMixed := httptest.NewRecorder()
+	mux.ServeHTTP(wMixed, reqMixed)
+	if wMixed.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /v2/responses for mixed-model, got %d: %s", wMixed.Code, wMixed.Body.String())
+	}
+	if chatCalled || !respCalled {
+		t.Errorf("expected only responses upstream to be called (chatCalled=%v, respCalled=%v)", chatCalled, respCalled)
+	}
+}
+
+func TestResponsesAPI_RequestModifyAndPassthrough(t *testing.T) {
+	var capturedAuth string
+	var capturedDeletedHeader string
+	var capturedExtraHeader string
+	var capturedBody map[string]interface{}
+
+	rawUpstreamJSON := `{"id":"resp_abc123","object":"response","created_at":1741476542,"status":"completed","model":"gpt-5-upstream","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"<thought>secret</thought>hello world","annotations":[]}]}],"custom_field":{"keep":"verbatim"}}`
+	rawUpstreamSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<thought>keep</thought>hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n"
+	rawUpstreamErr := `{"error":{"message":"Invalid input parameter 'foo'","type":"invalid_request_error","param":"foo","code":"unknown_parameter"}}`
+
+	var mode string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuth = r.Header.Get("Authorization")
+		capturedDeletedHeader = r.Header.Get("X-Remove-Me")
+		capturedExtraHeader = r.Header.Get("X-Added-Header")
+
+		bodyBytes, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(bodyBytes, &capturedBody)
+
+		switch mode {
+		case "json":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Upstream-Trace", "trace-json-1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(rawUpstreamJSON))
+		case "sse":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("X-Upstream-Trace", "trace-sse-1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(rawUpstreamSSE))
+		case "error":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Upstream-Err", "err-passthrough")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(rawUpstreamErr))
+		}
+	}))
+	defer ts.Close()
+
+	cfg := &Config{
+		Clients: ClientsConfig{
+			RateLimit: 100,
+			Auth:      []ClientAuth{{Name: "c1", Key: "client-key"}},
+		},
+		Models: []ModelConfig{
+			{
+				Name: "gpt-5",
+				Providers: []ModelProviderConfig{
+					{
+						Name:           "openai-resp",
+						Upstream:       ts.URL,
+						Model:          "gpt-5-upstream",
+						ApiType:        "responses",
+						ReasoningStart: "<thought>",
+						ReasoningEnd:   "</thought>",
+						RequestHeaders: RequestHeadersConfig{
+							Delete: []string{"X-Remove-Me"},
+							Extra: []map[string]interface{}{
+								{"X-Added-Header": "injected-val"},
+							},
+						},
+						RequestBody: RequestBodyConfig{
+							Delete: []interface{}{"previous_response_id", "input[].temp_flag"},
+							Extra: []map[string]interface{}{
+								{"store": false},
+								{"reasoning": map[string]interface{}{"effort": "high"}},
+							},
+						},
+					},
+				},
+			},
+		},
+		Providers: []ProviderConf{
+			{Name: "openai-resp", AuthKeys: []string{"upstream-key-1"}},
+		},
+	}
+
+	sm := NewStateManager()
+	router := NewRouter(cfg, sm)
+	proxyMgr := NewProxyManager()
+	handler := handleResponses(cfg, sm, router, proxyMgr)
+
+	reqJSON := `{
+		"model": "gpt-5",
+		"previous_response_id": "resp_old",
+		"reasoning": {"summary": "auto"},
+		"input": [{"role": "user", "content": "hi", "temp_flag": true}]
+	}`
+
+	// 1. Non-streaming JSON + request modification check
+	mode = "json"
+	req1 := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(reqJSON)))
+	req1.Header.Set("Authorization", "Bearer client-key")
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("X-Remove-Me", "secret-client-header")
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, req1)
+
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w1.Code, w1.Body.String())
+	}
+	if w1.Body.String() != rawUpstreamJSON {
+		t.Errorf("expected exact raw upstream JSON passthrough.\nwant: %s\ngot:  %s", rawUpstreamJSON, w1.Body.String())
+	}
+	if w1.Header().Get("X-Upstream-Trace") != "trace-json-1" {
+		t.Errorf("expected X-Upstream-Trace header preserved, got %q", w1.Header().Get("X-Upstream-Trace"))
+	}
+	if capturedAuth != "Bearer upstream-key-1" {
+		t.Errorf("expected upstream auth Bearer upstream-key-1, got %q", capturedAuth)
+	}
+	if capturedDeletedHeader != "" {
+		t.Errorf("expected X-Remove-Me to be deleted, got %q", capturedDeletedHeader)
+	}
+	if capturedExtraHeader != "injected-val" {
+		t.Errorf("expected X-Added-Header 'injected-val', got %q", capturedExtraHeader)
+	}
+	if capturedBody["model"] != "gpt-5-upstream" {
+		t.Errorf("expected model replaced to gpt-5-upstream, got %v", capturedBody["model"])
+	}
+	if _, exists := capturedBody["previous_response_id"]; exists {
+		t.Errorf("expected previous_response_id deleted")
+	}
+	if capturedBody["store"] != false {
+		t.Errorf("expected store=false injected, got %v", capturedBody["store"])
+	}
+	reasoningMap, ok := capturedBody["reasoning"].(map[string]interface{})
+	if !ok || reasoningMap["summary"] != "auto" || reasoningMap["effort"] != "high" {
+		t.Errorf("expected reasoning deep-merged, got %v", capturedBody["reasoning"])
+	}
+	inputArr := capturedBody["input"].([]interface{})
+	if _, exists := inputArr[0].(map[string]interface{})["temp_flag"]; exists {
+		t.Errorf("expected input[].temp_flag deleted")
+	}
+
+	// 2. Streaming SSE passthrough (no [DONE] added, no reasoning extraction)
+	mode = "sse"
+	req2 := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"gpt-5","input":"hi","stream":true}`)))
+	req2.Header.Set("Authorization", "Bearer client-key")
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for SSE, got %d", w2.Code)
+	}
+	if w2.Body.String() != rawUpstreamSSE {
+		t.Errorf("expected exact SSE passthrough.\nwant: %q\ngot:  %q", rawUpstreamSSE, w2.Body.String())
+	}
+	if w2.Header().Get("X-Upstream-Trace") != "trace-sse-1" {
+		t.Errorf("expected SSE header X-Upstream-Trace preserved, got %q", w2.Header().Get("X-Upstream-Trace"))
+	}
+
+	// 3. Upstream error response passthrough (400 error body not rewritten)
+	mode = "error"
+	req3 := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"gpt-5","input":"hi"}`)))
+	req3.Header.Set("Authorization", "Bearer client-key")
+	req3.Header.Set("Content-Type", "application/json")
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, req3)
+
+	if w3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 passthrough, got %d", w3.Code)
+	}
+	if w3.Body.String() != rawUpstreamErr {
+		t.Errorf("expected exact raw upstream error body passthrough.\nwant: %s\ngot:  %s", rawUpstreamErr, w3.Body.String())
+	}
+	if w3.Header().Get("X-Upstream-Err") != "err-passthrough" {
+		t.Errorf("expected error header X-Upstream-Err preserved, got %q", w3.Header().Get("X-Upstream-Err"))
+	}
+}
+
+func TestResponsesAPI_MultiKeyRetryAndFallback(t *testing.T) {
+	var callLog []string
+	var mu sync.Mutex
+
+	ts1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		callLog = append(callLog, "p1:"+key)
+		mu.Unlock()
+
+		if key == "p1-k1" {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"p1-k1 rate limited"}}`))
+			return
+		}
+		if key == "p1-k2" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"p1-k2 server error"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"resp_p1_ok"}`))
+	}))
+	defer ts1.Close()
+
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		callLog = append(callLog, "p2:"+key)
+		mu.Unlock()
+
+		if key == "p2-fail" {
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"p2-fail rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"resp_p2_ok","status":"completed"}`))
+	}))
+	defer ts2.Close()
+
+	// Subtest 1: p1-k1 (429) -> p1-k2 (500) -> skips non-responses provider -> p2-ok (200)
+	t.Run("MultiKeyAndProviderFallback", func(t *testing.T) {
+		mu.Lock()
+		callLog = nil
+		mu.Unlock()
+
+		cfg := &Config{
+			Clients: ClientsConfig{
+				RateLimit: 100,
+				Auth:      []ClientAuth{{Name: "c1", Key: "client-key"}},
+			},
+			Models: []ModelConfig{
+				{
+					Name: "resp-retry",
+					Providers: []ModelProviderConfig{
+						{Name: "p1", Upstream: ts1.URL, Model: "m1", ApiType: "responses"},
+						{Name: "p-chat-skip", Upstream: "http://127.0.0.1:1", Model: "m-skip", ApiType: "openai"},
+						{Name: "p2", Upstream: ts2.URL, Model: "m2", ApiType: "responses"},
+					},
+				},
+			},
+			Providers: []ProviderConf{
+				{Name: "p1", AuthKeys: []string{"p1-k1", "p1-k2"}},
+				{Name: "p-chat-skip", AuthKeys: []string{"skip-key"}},
+				{Name: "p2", AuthKeys: []string{"p2-ok"}},
+			},
+		}
+
+		sm := NewStateManager()
+		router := NewRouter(cfg, sm)
+		proxyMgr := NewProxyManager()
+		handler := handleResponses(cfg, sm, router, proxyMgr)
+
+		req := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"resp-retry","input":"hi"}`)))
+		req.Header.Set("Authorization", "Bearer client-key")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 after retries, got %d: %s", w.Code, w.Body.String())
+		}
+		if w.Body.String() != `{"id":"resp_p2_ok","status":"completed"}` {
+			t.Errorf("unexpected response body: %s", w.Body.String())
+		}
+		if !sm.IsUpstreamLocked("p1-k1") {
+			t.Errorf("expected p1-k1 to be locked after 429")
+		}
+		mu.Lock()
+		gotLog := append([]string(nil), callLog...)
+		mu.Unlock()
+		if len(gotLog) != 3 || gotLog[0] != "p1:p1-k1" || gotLog[1] != "p1:p1-k2" || gotLog[2] != "p2:p2-ok" {
+			t.Errorf("unexpected callLog: %v", gotLog)
+		}
+	})
+
+	// Subtest 2: Exhausted keys pass through last upstream error verbatim
+	t.Run("ExhaustedKeysPassthroughLastError", func(t *testing.T) {
+		cfg := &Config{
+			Clients: ClientsConfig{
+				RateLimit: 100,
+				Auth:      []ClientAuth{{Name: "c1", Key: "client-key"}},
+			},
+			Models: []ModelConfig{
+				{
+					Name: "resp-exhaust",
+					Providers: []ModelProviderConfig{
+						{Name: "p2", Upstream: ts2.URL, Model: "m2", ApiType: "responses"},
+					},
+				},
+			},
+			Providers: []ProviderConf{
+				{Name: "p2", AuthKeys: []string{"p2-fail"}},
+			},
+		}
+
+		sm := NewStateManager()
+		router := NewRouter(cfg, sm)
+		proxyMgr := NewProxyManager()
+		handler := handleResponses(cfg, sm, router, proxyMgr)
+
+		req := httptest.NewRequest(http.MethodPost, "/v2/responses", bytes.NewReader([]byte(`{"model":"resp-exhaust","input":"hi"}`)))
+		req.Header.Set("Authorization", "Bearer client-key")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429, got %d", w.Code)
+		}
+		if w.Header().Get("Retry-After") != "45" {
+			t.Errorf("expected Retry-After 45, got %q", w.Header().Get("Retry-After"))
+		}
+		if w.Body.String() != `{"error":{"message":"p2-fail rate limited"}}` {
+			t.Errorf("expected raw upstream 429 body preserved, got %s", w.Body.String())
+		}
+	})
+}
+
+
 
 

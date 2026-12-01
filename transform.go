@@ -70,6 +70,13 @@ func ModifyRequestBody(rawBody []byte, route *SelectedRoute, r *http.Request, cf
 	return p.TransformRequest(plugins.EndpointChat, rawBody, r, ctx)
 }
 
+// ModifyResponsesRequestBody applies model replacement, delete, and extra rules for the Responses API.
+func ModifyResponsesRequestBody(rawBody []byte, route *SelectedRoute, r *http.Request, cfg *Config, proxyMgr *ProxyManager) ([]byte, string, error) {
+	p := plugins.Get(route.ModelProvider.ApiType)
+	ctx := buildPluginContext(route, r, cfg, proxyMgr)
+	return p.TransformRequest(plugins.EndpointResponses, rawBody, r, ctx)
+}
+
 func ModifyImageRequestBody(rawBody []byte, route *SelectedRoute, r *http.Request) ([]byte, string, error) {
 	p := plugins.Get(route.ModelProvider.ApiType)
 	ctx := buildPluginContext(route, r, nil, nil)

@@ -8,8 +8,9 @@ type EndpointType string
 
 const (
 	EndpointChat               EndpointType = "chat"
-	EndpointImageGeneration   EndpointType = "image_generation"
-	EndpointImageEdit         EndpointType = "image_edit"
+	EndpointResponses          EndpointType = "responses"
+	EndpointImageGeneration    EndpointType = "image_generation"
+	EndpointImageEdit          EndpointType = "image_edit"
 	EndpointAudioSpeech        EndpointType = "audio_speech"
 	EndpointAudioTranscription EndpointType = "audio_transcription"
 )

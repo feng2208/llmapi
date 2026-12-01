@@ -4,7 +4,21 @@ import (
 	"errors"
 	"strings"
 	"sync"
+
+	"llmapi/plugins"
 )
+
+var (
+	ErrModelNotFound         = errors.New("model not found")
+	ErrNoProviders           = errors.New("no providers configured for this model")
+	ErrUnsupportedApiType    = errors.New("no upstream providers match the required api_type")
+	ErrAllProvidersExhausted = errors.New("all providers/keys are currently rate-limited or locked")
+)
+
+// IsResponsesApiType returns true if the configured api_type refers to the OpenAI Responses API.
+func IsResponsesApiType(apiType string) bool {
+	return strings.EqualFold(strings.TrimSpace(apiType), "responses")
+}
 
 type SelectedRoute struct {
 	ModelProvider *ModelProviderConfig
@@ -59,13 +73,31 @@ func (r *Router) findProviderConf(providerName string) *ProviderConf {
 // Optional excludeKeys allows callers to exclude keys already attempted in the current request.
 // Returns SelectedRoute or an error if no upstreams are available.
 func (r *Router) SelectRoute(modelName string, excludeKeys ...map[string]bool) (*SelectedRoute, error) {
+	return r.SelectRouteWithFilter(modelName, nil, excludeKeys...)
+}
+
+// SelectRouteForEndpoint chooses the best provider and auth key compatible with the given endpoint.
+// EndpointResponses only allows providers with api_type "responses"; all other endpoints exclude them.
+func (r *Router) SelectRouteForEndpoint(modelName string, endpoint plugins.EndpointType, excludeKeys ...map[string]bool) (*SelectedRoute, error) {
+	if endpoint == plugins.EndpointResponses {
+		return r.SelectRouteWithFilter(modelName, func(mp *ModelProviderConfig) bool {
+			return IsResponsesApiType(mp.ApiType)
+		}, excludeKeys...)
+	}
+	return r.SelectRouteWithFilter(modelName, func(mp *ModelProviderConfig) bool {
+		return !IsResponsesApiType(mp.ApiType)
+	}, excludeKeys...)
+}
+
+// SelectRouteWithFilter chooses the best provider matching allowProvider and auth key for the requested model.
+func (r *Router) SelectRouteWithFilter(modelName string, allowProvider func(*ModelProviderConfig) bool, excludeKeys ...map[string]bool) (*SelectedRoute, error) {
 	modelCfg := r.findModelConfig(modelName)
 	if modelCfg == nil {
-		return nil, errors.New("model not found")
+		return nil, ErrModelNotFound
 	}
 
 	if len(modelCfg.Providers) == 0 {
-		return nil, errors.New("no providers configured for this model")
+		return nil, ErrNoProviders
 	}
 
 	var excluded map[string]bool
@@ -73,9 +105,16 @@ func (r *Router) SelectRoute(modelName string, excludeKeys ...map[string]bool) (
 		excluded = excludeKeys[0]
 	}
 
+	matchedProviders := 0
+
 	// Iterate through the model's providers in order
 	for i := range modelCfg.Providers {
 		modelProvider := &modelCfg.Providers[i]
+		if allowProvider != nil && !allowProvider(modelProvider) {
+			continue
+		}
+		matchedProviders++
+
 		providerConf := r.findProviderConf(modelProvider.Name)
 		if providerConf == nil || len(providerConf.AuthKeys) == 0 {
 			continue // Skip if provider config or keys are missing
@@ -137,5 +176,9 @@ func (r *Router) SelectRoute(modelName string, excludeKeys ...map[string]bool) (
 		}
 	}
 
-	return nil, errors.New("all providers/keys are currently rate-limited or locked")
+	if allowProvider != nil && matchedProviders == 0 {
+		return nil, ErrUnsupportedApiType
+	}
+
+	return nil, ErrAllProvidersExhausted
 }

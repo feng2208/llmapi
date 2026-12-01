@@ -31,6 +31,30 @@ func (p *OpenAIPlugin) TransformRequest(endpoint EndpointType, rawBody []byte, r
 	}
 }
 
+func TransformOpenAIJSONBody(rawBody []byte, ctx *Context) ([]byte, string, error) {
+	var body map[string]interface{}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		return nil, "", fmt.Errorf("failed to parse JSON request body: %w", err)
+	}
+
+	// 1. Replace Model Name
+	if ctx != nil && ctx.ModelName != "" {
+		body["model"] = ctx.ModelName
+	}
+
+	// 2. Apply delete & extra config
+	if ctx != nil {
+		applyDeleteAndExtra(body, ctx.RequestBody)
+	}
+
+	modified, err := json.Marshal(body)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to marshal modified JSON: %w", err)
+	}
+
+	return modified, "application/json; charset=utf-8", nil
+}
+
 func transformOpenAIJsonRequest(rawBody []byte, ctx *Context) ([]byte, string, error) {
 	var body map[string]interface{}
 	if err := json.Unmarshal(rawBody, &body); err != nil {
